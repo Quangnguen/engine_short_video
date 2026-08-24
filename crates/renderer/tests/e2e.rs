@@ -44,6 +44,8 @@ fn composition_to_lower_to_render_produces_glyph_ink() {
         height: frame_h as u32,
         bg: "#FFFFFF".to_string(),
         root: scene_node,
+        audio: vec![],
+        visual: vec![],
     };
 
     let pm = renderer::render_scene(&scene, 0.0);
@@ -91,6 +93,8 @@ fn animated_textblock_renders_motion_and_settles_with_ink() {
         height: frame_h as u32,
         bg: "#FFFFFF".to_string(),
         root: scene_node,
+        audio: vec![],
+        visual: vec![],
     };
 
     // frame 0: entrance just starting (near-transparent, offset down).
@@ -136,6 +140,8 @@ fn determinism_frame_zero_rendered_twice_is_byte_identical() {
         height: frame_h as u32,
         bg: "#FFFFFF".to_string(),
         root: scene_node,
+        audio: vec![],
+        visual: vec![],
     };
 
     let a = renderer::render_scene(&scene, 0.0);
@@ -177,6 +183,8 @@ fn glow_effect_on_kinetic_text_halos_the_background_around_glyphs() {
         height: frame_h as u32,
         bg: "#000000".to_string(),
         root: scene_node.clone(),
+        audio: vec![],
+        visual: vec![],
     };
     let plain = renderer::render_scene(&plain_scene, 0.0);
 
@@ -196,7 +204,15 @@ fn glow_effect_on_kinetic_text_halos_the_background_around_glyphs() {
         id: None,
     };
     let glow_scene =
-        ir::scene::Scene { fps, width: frame_w as u32, height: frame_h as u32, bg: "#000000".to_string(), root: glow_group };
+        ir::scene::Scene {
+            fps,
+            width: frame_w as u32,
+            height: frame_h as u32,
+            bg: "#000000".to_string(),
+            root: glow_group,
+            audio: vec![],
+            visual: vec![],
+        };
     let glowed = renderer::render_scene(&glow_scene, 0.0);
 
     // Find a background pixel just outside the glyph ink in the plain render (fully

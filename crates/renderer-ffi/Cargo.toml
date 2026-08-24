@@ -1,0 +1,12 @@
+[package]
+name = "renderer-ffi"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+ir = { path = "../ir" }
+renderer = { path = "../renderer" }
+serde_json = { workspace = true }

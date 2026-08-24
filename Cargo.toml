@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/expr", "crates/ir", "crates/typography", "crates/lower", "crates/effects", "crates/renderer", "crates/cli", "crates/engine-wasm"]
+members = ["crates/expr", "crates/ir", "crates/typography", "crates/lower", "crates/effects", "crates/renderer", "crates/renderer-ffi", "crates/cli", "crates/engine-wasm"]
 
 [workspace.package]
 edition = "2021"

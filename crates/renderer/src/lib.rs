@@ -20,6 +20,24 @@ use tiny_skia::{BlendMode, Mask, Pixmap, PixmapPaint, Transform};
 /// (the daemon fetches/decodes) and passed in, so the renderer stays pure/deterministic.
 pub type MediaMap = HashMap<String, Pixmap>;
 
+/// Errors returned by the caller-owned output-buffer API.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RenderError {
+    OutputBufferSize { expected: usize, actual: usize },
+}
+
+impl std::fmt::Display for RenderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutputBufferSize { expected, actual } => {
+                write!(f, "output buffer has {actual} bytes; expected {expected}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
 /// Map `Group.blend` (a loose string, since it's authored/serialized IR) to a tiny-skia
 /// `BlendMode`. `None` and the unrecognized-string case both fall back to `SourceOver`
 /// (plain alpha compositing) rather than panicking on authoring typos.
@@ -85,6 +103,31 @@ fn apply_effects(pixmap: &mut Pixmap, effects: &[Effect], frame: f32, fps: f32) 
 /// always produces byte-identical output.
 pub fn render_scene(scene: &Scene, frame: f32) -> Pixmap {
     render_scene_with_media(scene, frame, &MediaMap::new())
+}
+
+/// Render into a caller-owned tight RGBA8 premultiplied buffer.
+///
+/// The buffer must contain exactly `scene.width * scene.height * 4` bytes. The format is
+/// deliberately the same as `tiny_skia::Pixmap::data()` so native integrations can later
+/// add their own stride and channel-order conversion without changing the core contract.
+pub fn render_scene_into(scene: &Scene, frame: f32, output: &mut [u8]) -> Result<(), RenderError> {
+    render_scene_into_with_media(scene, frame, output, &MediaMap::new())
+}
+
+/// Like [`render_scene_into`], with resolved image media available to the scene.
+pub fn render_scene_into_with_media(
+    scene: &Scene,
+    frame: f32,
+    output: &mut [u8],
+    media: &MediaMap,
+) -> Result<(), RenderError> {
+    let expected = scene.width as usize * scene.height as usize * 4;
+    if output.len() != expected {
+        return Err(RenderError::OutputBufferSize { expected, actual: output.len() });
+    }
+    let pm = render_scene_with_media(scene, frame, media);
+    output.copy_from_slice(pm.data());
+    Ok(())
 }
 
 /// Render with resolved media available to `Node::Image` (uri lookups).
@@ -214,6 +257,34 @@ fn draw_node(
 mod tests {
     use super::*;
     use ir::scene::Scene;
+
+    #[test]
+    fn render_into_matches_pixmap_data() {
+        let j = r##"{"fps":30,"width":8,"height":8,"bg":"#000000",
+          "root":{"type":"rect","x":2,"y":2,"w":4,"h":4,
+            "fill":{"paint":"solid","color":"#30B4FC"}}}"##;
+        let scene: Scene = serde_json::from_str(j).unwrap();
+        let expected = render_scene(&scene, 0.0);
+        let mut output = vec![0u8; 8 * 8 * 4];
+
+        render_scene_into(&scene, 0.0, &mut output).unwrap();
+
+        assert_eq!(output, expected.data());
+    }
+
+    #[test]
+    fn render_into_rejects_wrong_output_buffer_size() {
+        let j = r##"{"fps":30,"width":8,"height":8,"bg":"#000000",
+          "root":{"type":"group","children":[]}}"##;
+        let scene: Scene = serde_json::from_str(j).unwrap();
+
+        let err = render_scene_into(&scene, 0.0, &mut [0u8; 4]).unwrap_err();
+
+        assert_eq!(
+            err,
+            RenderError::OutputBufferSize { expected: 8 * 8 * 4, actual: 4 }
+        );
+    }
 
     #[test]
     fn group_rect_solid_fill_paints_center_pixel() {

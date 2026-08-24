@@ -85,8 +85,40 @@ mod tests {
     fn scene_roundtrips_through_serialize() {
         let j = r##"{"fps":30,"width":1,"height":1,"bg":"#000","root":{"type":"group"}}"##;
         let s: Scene = serde_json::from_str(j).unwrap();
+        assert_eq!(s.version, 1);
         let back = serde_json::to_string(&s).unwrap();
         let s2: Scene = serde_json::from_str(&back).unwrap();
         assert_eq!(s2.width, 1);
+    }
+
+    #[test]
+    fn scene_validation_rejects_invalid_settings() {
+        let invalid: Scene = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "fps": 0,
+            "width": 0,
+            "height": 1080,
+            "bg": "#000000",
+            "root": { "type": "group" }
+        })).unwrap();
+
+        assert_eq!(
+            invalid.validate(),
+            Err(SceneError::InvalidDimensions { width: 0, height: 1080 })
+        );
+    }
+
+    #[test]
+    fn scene_validation_rejects_unsupported_version() {
+        let scene: Scene = serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "fps": 30,
+            "width": 1920,
+            "height": 1080,
+            "bg": "#000000",
+            "root": { "type": "group" }
+        })).unwrap();
+
+        assert_eq!(scene.validate(), Err(SceneError::UnsupportedVersion(2)));
     }
 }

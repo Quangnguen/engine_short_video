@@ -13,6 +13,9 @@ pub struct Effect {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scene {
+    /// Version of the serialized Scene format. Missing values read as the initial version.
+    #[serde(default = "scene_version")]
+    pub version: u32,
     pub fps: f32,
     pub width: u32,
     pub height: u32,
@@ -29,6 +32,45 @@ pub struct Scene {
     /// `root` into these so the render draws from tracks directly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visual: Vec<VisualTrack>,
+}
+
+fn scene_version() -> u32 { 1 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SceneError {
+    UnsupportedVersion(u32),
+    InvalidDimensions { width: u32, height: u32 },
+    InvalidFps,
+}
+
+impl std::fmt::Display for SceneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedVersion(version) => write!(f, "unsupported scene version {version}"),
+            Self::InvalidDimensions { width, height } => {
+                write!(f, "scene dimensions must be non-zero, got {width}x{height}")
+            }
+            Self::InvalidFps => write!(f, "scene fps must be finite and greater than zero"),
+        }
+    }
+}
+
+impl std::error::Error for SceneError {}
+
+impl Scene {
+    /// Validate the format version and render-critical scene settings before rendering.
+    pub fn validate(&self) -> Result<(), SceneError> {
+        if self.version != 1 {
+            return Err(SceneError::UnsupportedVersion(self.version));
+        }
+        if self.width == 0 || self.height == 0 {
+            return Err(SceneError::InvalidDimensions { width: self.width, height: self.height });
+        }
+        if !self.fps.is_finite() || self.fps <= 0.0 {
+            return Err(SceneError::InvalidFps);
+        }
+        Ok(())
+    }
 }
 
 /// A visual timeline lane: ordered regions placed on the shared timeline. `id` names it

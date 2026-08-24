@@ -32,7 +32,7 @@ pub fn load_default_fontset(font_path: &Path) -> FontSet {
 /// `render_scene`). Never re-lower inside a per-frame loop.
 pub fn lower_to_scene(comp: &CompNode, fonts: &FontSet, fps: f32, width: u32, height: u32, bg: &str) -> Scene {
     let root: Node = lower::lower(comp, fonts, fps, width as f32, height as f32);
-    Scene { fps, width, height, bg: bg.to_string(), root, audio: vec![], visual: vec![] }
+    Scene { version: 1, fps, width, height, bg: bg.to_string(), root, audio: vec![], visual: vec![] }
 }
 
 /// Render `n_frames` frames of `scene` (frame 0..n_frames) to `dir/f%04d.png`. Returns the

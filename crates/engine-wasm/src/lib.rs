@@ -76,7 +76,7 @@ pub fn bake(composition_json: &str, fonts_json: &str, audio_json: &str, w: u32, 
         .map(|r| r.start + r.duration.unwrap_or(0.0))
         .fold(0.0_f32, f32::max);
     let visual = lower::build_visual_tracks(&comp, audio_end);
-    let scene = Scene { fps, width: w, height: h, bg: bg.to_string(), root, audio, visual };
+    let scene = Scene { version: 1, fps, width: w, height: h, bg: bg.to_string(), root, audio, visual };
     serde_json::to_string(&scene).unwrap_or_else(|e| panic!("engine-wasm bake: serialize Scene: {e}"))
 }
 
@@ -116,14 +116,14 @@ impl Engine {
         let mut fonts = FontSet::new();
         fonts.insert("default".to_string(), font);
         let root: Node = lower::lower(&comp, &fonts, fps, w as f32, h as f32);
-        let scene = Scene { fps, width: w, height: h, bg: "#000000".to_string(), root, audio: vec![], visual: vec![] };
+        let scene = Scene { version: 1, fps, width: w, height: h, bg: "#000000".to_string(), root, audio: vec![], visual: vec![] };
         Engine { comp, fonts, w, h, fps, scene }
     }
 
     /// Re-lower `self.comp` → `self.scene` after an edit.
     fn relower(&mut self) {
         let root = lower::lower(&self.comp, &self.fonts, self.fps, self.w as f32, self.h as f32);
-        self.scene = Scene { fps: self.fps, width: self.w, height: self.h, bg: "#000000".to_string(), root, audio: vec![], visual: vec![] };
+        self.scene = Scene { version: 1, fps: self.fps, width: self.w, height: self.h, bg: "#000000".to_string(), root, audio: vec![], visual: vec![] };
     }
 }
 

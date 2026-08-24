@@ -39,6 +39,7 @@ fn composition_to_lower_to_render_produces_glyph_ink() {
     let scene_node = lower::lower(&comp, &fonts, fps, frame_w, frame_h);
 
     let scene = ir::scene::Scene {
+        version: 1,
         fps,
         width: frame_w as u32,
         height: frame_h as u32,
@@ -88,6 +89,7 @@ fn animated_textblock_renders_motion_and_settles_with_ink() {
     let (frame_w, frame_h, fps) = (1080.0, 1920.0, 30.0);
     let scene_node = lower::lower(&comp, &fonts, fps, frame_w, frame_h);
     let scene = ir::scene::Scene {
+        version: 1,
         fps,
         width: frame_w as u32,
         height: frame_h as u32,
@@ -135,6 +137,7 @@ fn determinism_frame_zero_rendered_twice_is_byte_identical() {
     let (frame_w, frame_h, fps) = (1080.0, 1920.0, 30.0);
     let scene_node = lower::lower(&comp, &fonts, fps, frame_w, frame_h);
     let scene = ir::scene::Scene {
+        version: 1,
         fps,
         width: frame_w as u32,
         height: frame_h as u32,
@@ -178,6 +181,7 @@ fn glow_effect_on_kinetic_text_halos_the_background_around_glyphs() {
     let scene_node = lower::lower(&comp, &fonts, fps, frame_w, frame_h);
 
     let plain_scene = ir::scene::Scene {
+        version: 1,
         fps,
         width: frame_w as u32,
         height: frame_h as u32,
@@ -205,6 +209,7 @@ fn glow_effect_on_kinetic_text_halos_the_background_around_glyphs() {
     };
     let glow_scene =
         ir::scene::Scene {
+            version: 1,
             fps,
             width: frame_w as u32,
             height: frame_h as u32,

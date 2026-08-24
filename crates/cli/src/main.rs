@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use cli::{demo_composition, load_default_fontset, lower_to_scene, render_scene_to_mp4};
+use cli::{demo_composition, load_default_fontset, lower_to_scene, render_frame_to_png, render_scene_to_mp4};
 use ir::comp::CompNode;
 
 const DEFAULT_W: u32 = 1080;
@@ -20,11 +20,13 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("render") => cmd_render(&args[2..]),
+        Some("render-frame") => cmd_render_frame(&args[2..]),
         Some("demo") => cmd_demo(&args[2..]),
         Some("serve") => cmd_serve(&args[2..]),
         _ => {
             eprintln!("usage:");
             eprintln!("  cli render <composition.json> <font.ttf> <out.mp4> [--w W --h H --fps FPS --frames N]");
+            eprintln!("  cli render-frame <composition.json> <font.ttf> <out.png> [--frame FRAME --w W --h H --fps FPS]");
             eprintln!("  cli demo <font.ttf> <out.mp4>");
             eprintln!("  cli serve <font.ttf> [--port 7777 --out-dir ./engine-out]");
             ExitCode::FAILURE
@@ -83,6 +85,51 @@ fn cmd_render(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("cli: render failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_render_frame(args: &[String]) -> ExitCode {
+    if args.len() < 3 {
+        eprintln!("usage: cli render-frame <composition.json> <font.ttf> <out.png> [--frame FRAME --w W --h H --fps FPS]");
+        return ExitCode::FAILURE;
+    }
+    let comp_path = PathBuf::from(&args[0]);
+    let font_path = PathBuf::from(&args[1]);
+    let out_path = PathBuf::from(&args[2]);
+    let mut frame = 0.0;
+    let mut render_args = Vec::new();
+    let mut i = 3;
+    while i < args.len() {
+        if args[i] == "--frame" {
+            let value = args.get(i + 1).unwrap_or_else(|| panic!("missing value for --frame"));
+            frame = value.parse().expect("--frame must be a number");
+            i += 2;
+        } else {
+            render_args.push(args[i].clone());
+            if let Some(value) = args.get(i + 1) {
+                render_args.push(value.clone());
+            }
+            i += 2;
+        }
+    }
+    let opts = parse_opts(&render_args);
+
+    let json = std::fs::read_to_string(&comp_path)
+        .unwrap_or_else(|e| panic!("cli: failed to read {}: {e}", comp_path.display()));
+    let comp: CompNode = serde_json::from_str(&json)
+        .unwrap_or_else(|e| panic!("cli: failed to parse Composition JSON {}: {e}", comp_path.display()));
+    let fonts = load_default_fontset(&font_path);
+    let scene = lower_to_scene(&comp, &fonts, opts.fps as f32, opts.w, opts.h, "#000000");
+
+    match render_frame_to_png(&scene, frame, &out_path) {
+        Ok(()) => {
+            println!("wrote {} (frame {}, {}x{})", out_path.display(), frame, opts.w, opts.h);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("cli: render-frame failed: {e}");
             ExitCode::FAILURE
         }
     }

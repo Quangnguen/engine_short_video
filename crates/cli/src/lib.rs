@@ -47,6 +47,13 @@ pub fn render_frames_to_dir(scene: &Scene, n_frames: usize, dir: &Path) -> std::
     Ok(n_frames)
 }
 
+/// Render one frame of `scene` to a PNG file. Validates the scene before allocating the pixmap.
+pub fn render_frame_to_png(scene: &Scene, frame: f32, out_path: &Path) -> std::io::Result<()> {
+    scene.validate().map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let pm = render_scene(scene, frame);
+    pm.save_png(out_path).map_err(|e| std::io::Error::other(format!("save_png: {e}")))
+}
+
 /// Encode a `f%04d.png` sequence in `frames_dir` into an H.264/yuv420p mp4 at `out_path`,
 /// via a plain `ffmpeg` subprocess invocation (image2 demuxer -> libx264). Requires `ffmpeg`
 /// on PATH; returns an error (not a panic) if the binary is missing or exits non-zero, so
@@ -180,6 +187,19 @@ mod tests {
             assert!(entry.metadata().unwrap().len() > 0, "PNG file should be nonzero size");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_frame_to_png_writes_a_nonempty_png() {
+        let scene = demo_scene();
+        let out = std::env::temp_dir().join(format!("mintube-cli-test-frame-{}.png", std::process::id()));
+
+        render_frame_to_png(&scene, 15.0, &out).expect("render frame");
+
+        let bytes = std::fs::read(&out).expect("read PNG");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(!bytes.is_empty());
+        let _ = std::fs::remove_file(&out);
     }
 
     fn ffmpeg_available() -> bool {

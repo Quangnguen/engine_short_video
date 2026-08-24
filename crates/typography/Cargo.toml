@@ -1,0 +1,8 @@
+[package]
+name = "typography"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+ttf-parser = { workspace = true }
+rustybuzz = { workspace = true }

@@ -1,0 +1,11 @@
+[package]
+name = "ir"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+expr = { path = "../expr" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+Cargo.lock
+web/pkg/
+web/*.ttf
+web/composition.json
+
+# local render daemon output (heavy, reproducible)
+engine-out/
+**/engine-out/

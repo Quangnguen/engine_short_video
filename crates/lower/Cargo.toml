@@ -1,0 +1,9 @@
+[package]
+name = "lower"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+ir = { path = "../ir" }
+typography = { path = "../typography" }
+expr = { path = "../expr" }

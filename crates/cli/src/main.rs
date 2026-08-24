@@ -10,6 +10,8 @@ use std::process::ExitCode;
 
 use cli::{demo_composition, load_default_fontset, lower_to_scene, render_frame_to_png, render_scene_to_mp4};
 use ir::comp::CompNode;
+use renderer::render_scene;
+use std::time::Instant;
 
 const DEFAULT_W: u32 = 1080;
 const DEFAULT_H: u32 = 1920;
@@ -21,12 +23,14 @@ fn main() -> ExitCode {
     match args.get(1).map(String::as_str) {
         Some("render") => cmd_render(&args[2..]),
         Some("render-frame") => cmd_render_frame(&args[2..]),
+        Some("bench") => cmd_bench(&args[2..]),
         Some("demo") => cmd_demo(&args[2..]),
         Some("serve") => cmd_serve(&args[2..]),
         _ => {
             eprintln!("usage:");
             eprintln!("  cli render <composition.json> <font.ttf> <out.mp4> [--w W --h H --fps FPS --frames N]");
             eprintln!("  cli render-frame <composition.json> <font.ttf> <out.png> [--frame FRAME --w W --h H --fps FPS]");
+            eprintln!("  cli bench <font.ttf> [--frames N]");
             eprintln!("  cli demo <font.ttf> <out.mp4>");
             eprintln!("  cli serve <font.ttf> [--port 7777 --out-dir ./engine-out]");
             ExitCode::FAILURE
@@ -133,6 +137,35 @@ fn cmd_render_frame(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn cmd_bench(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("usage: cli bench <font.ttf> [--frames N]");
+        return ExitCode::FAILURE;
+    }
+    let font_path = PathBuf::from(&args[0]);
+    let opts = parse_opts(&args[1..]);
+    let fonts = load_default_fontset(&font_path);
+    let frames = opts.frames.max(1);
+
+    println!("benchmark: demo render, {frames} frames per size");
+    for (width, height) in [(540, 960), (1080, 1920)] {
+        let comp = demo_composition();
+        let scene = lower_to_scene(&comp, &fonts, DEFAULT_FPS as f32, width, height, "#000000");
+        let started = Instant::now();
+        let mut checksum = 0u8;
+        for frame in 0..frames {
+            let pixmap = render_scene(&scene, frame as f32);
+            checksum ^= pixmap.data().iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+            std::hint::black_box(&pixmap);
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        let ms_per_frame = elapsed * 1000.0 / frames as f64;
+        let fps = frames as f64 / elapsed;
+        println!("{width}x{height}: {ms_per_frame:.2} ms/frame, {fps:.2} fps, checksum {checksum:02x}");
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_demo(args: &[String]) -> ExitCode {

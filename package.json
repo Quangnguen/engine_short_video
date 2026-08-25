@@ -1,0 +1,8 @@
+{
+  "name": "mintube-engine-workspace",
+  "private": true,
+  "workspaces": [
+    "expo-app",
+    "packages/*"
+  ]
+}

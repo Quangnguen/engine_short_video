@@ -1,0 +1,38 @@
+{
+  "name": "mintube-renderer",
+  "version": "0.1.0",
+  "description": "Native Rust renderer bridge for mintube-engine",
+  "main": "build/index.js",
+  "types": "build/index.d.ts",
+  "scripts": {
+    "build": "node internal/module_scripts/build.js",
+    "clean": "node internal/module_scripts/clean.js",
+    "lint": "eslint src/",
+    "test": "node internal/module_scripts/test.js",
+    "prepare": "node internal/module_scripts/prepare.js",
+    "open:ios": "node internal/module_scripts/open-ios.js",
+    "open:android": "node internal/module_scripts/open-android.js"
+  },
+  "keywords": [
+    "react-native",
+    "expo",
+    "mintube-renderer",
+    "MintubeRenderer"
+  ],
+  "repository": "",
+  "bugs": {
+    "url": "/issues"
+  },
+  "author": "Quangnguyenn <tomatosweet03@gmail.com> ()",
+  "license": "MIT",
+  "homepage": "#readme",
+  "dependencies": {},
+  "devDependencies": {
+    "typescript": "^5.9.2"
+  },
+  "peerDependencies": {
+    "expo": "*",
+    "react": "*",
+    "react-native": "*"
+  }
+}

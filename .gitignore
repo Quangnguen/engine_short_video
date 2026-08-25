@@ -1,9 +1,11 @@
 /target
 **/*.rs.bk
 Cargo.lock
+node_modules/
 web/pkg/
 web/*.ttf
 web/composition.json
+
 
 # local render daemon output (heavy, reproducible)
 engine-out/

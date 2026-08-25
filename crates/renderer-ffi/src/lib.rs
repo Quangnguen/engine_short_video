@@ -128,10 +128,13 @@ pub unsafe extern "C" fn renderer_frame(
 }
 
 /// JNI-naming-convention wrappers around the plain C ABI above, so `expo.modules.mintuberenderer
-/// .MintubeRendererModule`'s `external fun` declarations resolve without a separate C++/CMake
-/// bridge. Mangled names encode the Kotlin package+class exactly (dots -> underscores; a literal
-/// underscore in a real identifier would need `_1` escaping, but none of these names have one) —
-/// rename the Kotlin class or move package and these must be renamed to match.
+/// .RustBridge`'s `external fun` declarations resolve without a separate C++/CMake bridge.
+/// `RustBridge` is a single Kotlin `object` shared by both the Expo Module (infrequent calls:
+/// createScene/destroyScene) and the native View's own per-frame draw loop (renderFrame) — one
+/// `loadLibrary` + one set of JNI symbols either caller can use, instead of duplicating the
+/// binding per Kotlin class. Mangled names encode the Kotlin package+class exactly (dots ->
+/// underscores; a literal underscore in a real identifier would need `_1` escaping, but none of
+/// these names have one) — rename `RustBridge` or move package and these must be renamed to match.
 #[cfg(target_os = "android")]
 mod android {
     use jni::objects::{JByteArray, JClass};
@@ -139,7 +142,7 @@ mod android {
     use jni::JNIEnv;
 
     #[no_mangle]
-    pub extern "system" fn Java_expo_modules_mintuberenderer_MintubeRendererModule_rendererSceneCreate<'local>(
+    pub extern "system" fn Java_expo_modules_mintuberenderer_RustBridge_rendererSceneCreate<'local>(
         env: JNIEnv<'local>,
         _class: JClass<'local>,
         json: JByteArray<'local>,
@@ -152,7 +155,7 @@ mod android {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_expo_modules_mintuberenderer_MintubeRendererModule_rendererSceneDestroy(
+    pub extern "system" fn Java_expo_modules_mintuberenderer_RustBridge_rendererSceneDestroy(
         _env: JNIEnv,
         _class: JClass,
         scene_id: jlong,
@@ -165,7 +168,7 @@ mod android {
     /// `GetByteArrayElements` open, but that API's GC/threading rules are easy to violate;
     /// correctness first, revisit only if profiling says this copy actually matters.
     #[no_mangle]
-    pub extern "system" fn Java_expo_modules_mintuberenderer_MintubeRendererModule_rendererFrame<'local>(
+    pub extern "system" fn Java_expo_modules_mintuberenderer_RustBridge_rendererFrame<'local>(
         env: JNIEnv<'local>,
         _class: JClass<'local>,
         scene_id: jlong,

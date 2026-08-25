@@ -28,6 +28,9 @@
   "homepage": "#readme",
   "dependencies": {},
   "devDependencies": {
+    "@types/react": "*",
+    "react": "*",
+    "react-native": "*",
     "typescript": "^5.9.2"
   },
   "peerDependencies": {

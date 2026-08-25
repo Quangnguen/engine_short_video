@@ -1,37 +1,35 @@
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
-import MintubeRenderer from 'mintube-renderer';
+import { MintubeRendererView } from 'mintube-renderer';
 
-// bg #1AD67D -> RGBA(26,214,125,255): if the JNI round trip (create -> render -> destroy) is
-// correct, that's exactly what the first pixel should read back as.
+// A visible scene: dark background, a solid yellow rect — so the native view's onDraw loop
+// (renderer_frame -> Bitmap.setPixels -> canvas.drawBitmap) has something to actually show,
+// not just a solid color that could be a black-screen bug in disguise.
 const SCENE = JSON.stringify({
   fps: 30,
-  width: 4,
-  height: 4,
-  bg: '#1AD67D',
-  root: { type: 'group' },
+  width: 200,
+  height: 200,
+  bg: '#1A1A1A',
+  root: {
+    type: 'group',
+    children: [
+      {
+        type: 'rect',
+        x: 40,
+        y: 40,
+        w: 120,
+        h: 120,
+        fill: { paint: 'solid', color: '#FFD23F' },
+      },
+    ],
+  },
 });
 
 export default function App() {
-  const [status, setStatus] = useState('running…');
-
-  useEffect(() => {
-    try {
-      const sceneId = MintubeRenderer.createScene(SCENE);
-      const pixels = MintubeRenderer.renderFrameBytes(sceneId, 0, 4, 4);
-      MintubeRenderer.destroyScene(sceneId);
-      const firstPixel = Array.from(pixels.slice(0, 4));
-      setStatus(`sceneId=${sceneId} bytes=${pixels.length} firstPixel=[${firstPixel.join(',')}]`);
-    } catch (e: any) {
-      setStatus('ERROR: ' + (e?.message ?? String(e)));
-    }
-  }, []);
-
   return (
     <View style={styles.container}>
-      <Text>renderer-ffi JNI smoke test</Text>
-      <Text style={styles.mono}>{status}</Text>
+      <Text style={styles.label}>MintubeRendererView — native draw loop</Text>
+      <MintubeRendererView sceneJson={SCENE} style={styles.renderer} />
       <StatusBar style="auto" />
     </View>
   );
@@ -45,9 +43,14 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     padding: 20,
   },
-  mono: {
-    marginTop: 12,
-    fontFamily: 'monospace',
-    textAlign: 'center',
+  label: {
+    marginBottom: 12,
+    fontSize: 13,
+    color: '#333',
+  },
+  renderer: {
+    width: 200,
+    height: 200,
+    backgroundColor: '#000',
   },
 });

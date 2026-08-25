@@ -33,6 +33,11 @@ class MintubeRendererModule : Module() {
       Prop("sceneJson") { view: MintubeRendererView, json: String ->
         view.setSceneJson(json)
       }
+      // {compositionJson, fontBase64, bg?, imageUri?, imageBase64?} as one JSON string — see
+      // MintubeRendererView.setSource for why this is one blob instead of several props.
+      Prop("source") { view: MintubeRendererView, json: String ->
+        view.setSource(json)
+      }
     }
   }
 }

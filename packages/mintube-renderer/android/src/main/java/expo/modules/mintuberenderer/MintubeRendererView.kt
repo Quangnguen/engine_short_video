@@ -1,100 +1,147 @@
 package expo.modules.mintuberenderer
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
+import android.util.Base64
 import android.view.Choreographer
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.ViewGroup
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.views.ExpoView
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-
-private const val FORMAT_BGRA = 1
+import org.json.JSONObject
 
 /**
- * Preview v2 (architecture doc §5): a native view with its own display loop, calling
- * `renderer_frame` directly from `onDraw` — no JS in the per-frame path. `Choreographer` drives
- * one redraw per display vsync; each redraw renders straight into a caller-owned byte buffer,
- * reinterpreted as an `IntArray` for `Bitmap.setPixels` (BGRA little-endian bytes == 0xAARRGGBB
- * ints, which is exactly what `Bitmap.setPixels` expects — see the byte-order note below).
+ * Preview v2, zero-copy (architecture doc §5/§3.3): a `SurfaceView`'s own display loop calls
+ * `RustBridge.rendererPresentFrame` directly from `Choreographer`, which renders straight into
+ * the `Surface`'s locked native buffer (`ANativeWindow_lock`) — no pixel bytes cross the JNI
+ * boundary, unlike the `renderFrame`+`Bitmap.setPixels` path. No JS in the per-frame loop either
+ * way; this just also drops the two pixel-buffer copies that path still had.
  */
-class MintubeRendererView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
+class MintubeRendererView(context: Context, appContext: AppContext) : ExpoView(context, appContext), SurfaceHolder.Callback {
+  private val surfaceView = SurfaceView(context)
+  private var surfaceId: Long = 0
   private var sceneId: Long = 0
-  private var bitmap: Bitmap? = null
-  private var pixelBytes: ByteArray? = null
+  private var running = false
   private var startedAtNanos: Long = 0
-  private var attached = false
+
+  private var currentSurface: Surface? = null
+  private var source: JSONObject? = null
+  private var rawSceneJson: String? = null
 
   private val choreographer = Choreographer.getInstance()
   private val frameCallback = object : Choreographer.FrameCallback {
     override fun doFrame(frameTimeNanos: Long) {
-      if (!attached) return
-      invalidate()
+      if (!running) return
+      if (startedAtNanos == 0L) startedAtNanos = frameTimeNanos
+      if (sceneId != 0L && surfaceId != 0L) {
+        val timeMs = ((frameTimeNanos - startedAtNanos) / 1_000_000).toInt()
+        RustBridge.rendererPresentFrame(surfaceId, sceneId, timeMs)
+      }
       choreographer.postFrameCallback(this)
     }
   }
 
-  /** Swap in a new scene (destroying the old one, if any) and restart the clock at frame 0. */
-  fun setSceneJson(json: String) {
-    if (sceneId != 0L) RustBridge.rendererSceneDestroy(sceneId)
-    sceneId = RustBridge.rendererSceneCreate(json.toByteArray(Charsets.UTF_8))
-    startedAtNanos = 0
-    invalidate()
+  init {
+    addView(surfaceView, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    surfaceView.holder.addCallback(this)
   }
 
-  override fun onAttachedToWindow() {
-    super.onAttachedToWindow()
-    attached = true
-    choreographer.postFrameCallback(frameCallback)
+  /**
+   * A Composition (+ font, + optional image) to lower and render on-device, from a JSON blob
+   * shaped `{compositionJson, fontBase64, width, height, bg?, imageUri?, imageBase64?}` — one
+   * Prop instead of several so there's no ordering hazard between which field arrives first.
+   * `width`/`height` are the actual render-target resolution (e.g. 1080x1920), independent of
+   * whatever dp size the view is laid out at on screen — see `rendererSurfaceAttach`.
+   */
+  fun setSource(json: String) {
+    rawSceneJson = null
+    source = JSONObject(json)
+    trySetup()
+  }
+
+  /** A render-ready ir::scene::Scene, JSON-encoded (no text lowering) — for pre-baked scenes,
+   * bypassing the Composition path above. `width`/`height` come from the Scene JSON itself. */
+  fun setSceneJson(json: String) {
+    source = null
+    rawSceneJson = json
+    trySetup()
+  }
+
+  override fun surfaceCreated(holder: SurfaceHolder) {
+    currentSurface = holder.surface
+    trySetup()
+  }
+
+  /** Runs once both a `Surface` and a pending scene (`source` or `rawSceneJson`) are available —
+   * order isn't guaranteed (a Prop can apply before or after the native surface exists), so
+   * every entry point calls this. */
+  private fun trySetup() {
+    val surface = currentSurface ?: return
+    val raw = rawSceneJson
+    val src = source
+
+    val w: Int
+    val h: Int
+    if (raw != null) {
+      val obj = JSONObject(raw)
+      w = obj.getInt("width")
+      h = obj.getInt("height")
+    } else if (src != null) {
+      w = src.getInt("width")
+      h = src.getInt("height")
+    } else {
+      return
+    }
+
+    if (surfaceId != 0L) RustBridge.rendererSurfaceDetach(surfaceId)
+    surfaceId = RustBridge.rendererSurfaceAttach(surface, w, h)
+
+    if (sceneId != 0L) RustBridge.rendererSceneDestroy(sceneId)
+    if (raw != null) {
+      sceneId = RustBridge.rendererSceneCreate(raw.toByteArray(Charsets.UTF_8))
+    } else if (src != null) {
+      val compositionJson = src.getString("compositionJson").toByteArray(Charsets.UTF_8)
+      val fontBytes = Base64.decode(src.getString("fontBase64"), Base64.DEFAULT)
+      val bg = src.optString("bg", "#000000")
+      sceneId = RustBridge.rendererSceneCreateFromComposition(compositionJson, fontBytes, w, h, 30f, bg)
+
+      if (sceneId != 0L && src.has("imageUri") && src.has("imageBase64")) {
+        val uri = src.getString("imageUri")
+        val imageBytes = Base64.decode(src.getString("imageBase64"), Base64.DEFAULT)
+        RustBridge.rendererSetImage(sceneId, uri, imageBytes)
+      }
+    }
+    startedAtNanos = 0
+
+    if (!running) {
+      running = true
+      choreographer.postFrameCallback(frameCallback)
+    }
+  }
+
+  override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+    // Buffer geometry is forced explicitly in rendererSurfaceAttach (independent of the on-
+    // screen size Android reports here), so there's nothing to react to on resize.
+  }
+
+  override fun surfaceDestroyed(holder: SurfaceHolder) {
+    running = false
+    choreographer.removeFrameCallback(frameCallback)
+    currentSurface = null
+    if (surfaceId != 0L) {
+      RustBridge.rendererSurfaceDetach(surfaceId)
+      surfaceId = 0
+    }
   }
 
   override fun onDetachedFromWindow() {
-    attached = false
+    running = false
     choreographer.removeFrameCallback(frameCallback)
     if (sceneId != 0L) {
       RustBridge.rendererSceneDestroy(sceneId)
       sceneId = 0
     }
     super.onDetachedFromWindow()
-  }
-
-  override fun onDraw(canvas: Canvas) {
-    super.onDraw(canvas)
-    val w = width
-    val h = height
-    if (sceneId == 0L || w <= 0 || h <= 0) {
-      canvas.drawColor(Color.BLACK)
-      return
-    }
-
-    var bmp = bitmap
-    if (bmp == null || bmp.width != w || bmp.height != h) {
-      bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-      bitmap = bmp
-    }
-
-    val stride = w * 4
-    var bytes = pixelBytes
-    if (bytes == null || bytes.size != stride * h) {
-      bytes = ByteArray(stride * h)
-      pixelBytes = bytes
-    }
-
-    if (startedAtNanos == 0L) startedAtNanos = System.nanoTime()
-    val timeMs = ((System.nanoTime() - startedAtNanos) / 1_000_000).toInt()
-
-    val result = RustBridge.rendererFrame(sceneId, timeMs, bytes, w, h, stride, FORMAT_BGRA)
-    if (result != 0) {
-      canvas.drawColor(Color.BLACK)
-      return
-    }
-
-    // BGRA bytes [B,G,R,A] read as a little-endian int give 0xAARRGGBB — Bitmap.setPixels'
-    // expected packed-ARGB format — so this is a reinterpret, not a per-pixel conversion.
-    val ints = IntArray(w * h)
-    ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(ints)
-    bmp.setPixels(ints, 0, w, 0, 0, w, h)
-    canvas.drawBitmap(bmp, 0f, 0f, null)
   }
 }

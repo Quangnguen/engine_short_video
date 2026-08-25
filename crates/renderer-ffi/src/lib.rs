@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use std::slice;
 use std::sync::{Mutex, OnceLock};
 
+use ir::comp::CompNode;
 use ir::scene::Scene;
+use renderer::MediaMap;
 
 const FORMAT_RGBA: u32 = 0;
 const FORMAT_BGRA: u32 = 1;
@@ -26,14 +28,29 @@ const ERR_SIZE_MISMATCH: i32 = -3;
 const ERR_BUFFER: i32 = -4;
 const ERR_LOCK: i32 = -6;
 
+/// A scene plus whatever media (images, by uri) it references. Media is attached after
+/// creation via `renderer_set_image` — an `Image` node with no matching uri is a silent no-op,
+/// same as `renderer::render_scene_with_media` already does for the web/cli paths.
+struct SceneEntry {
+    scene: Scene,
+    media: MediaMap,
+}
+
 struct Registry {
     next_id: u64,
-    scenes: HashMap<u64, Scene>,
+    scenes: HashMap<u64, SceneEntry>,
 }
 
 fn registry() -> &'static Mutex<Registry> {
     static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(Registry { next_id: 1, scenes: HashMap::new() }))
+}
+
+fn insert_scene(registry: &mut Registry, scene: Scene) -> u64 {
+    let id = registry.next_id;
+    registry.next_id = registry.next_id.wrapping_add(1).max(1);
+    registry.scenes.insert(id, SceneEntry { scene, media: MediaMap::new() });
+    id
 }
 
 /// Parse and store a Scene JSON document, returning its process-local id.
@@ -53,10 +70,124 @@ pub unsafe extern "C" fn renderer_scene_create(json_ptr: *const u8, json_len: us
         Ok(registry) => registry,
         Err(_) => return 0,
     };
-    let id = registry.next_id;
-    registry.next_id = registry.next_id.wrapping_add(1).max(1);
-    registry.scenes.insert(id, scene);
-    id
+    insert_scene(&mut registry, scene)
+}
+
+/// Parse a Composition JSON document (not a Scene — `TextBlock`/`Captions`/`Group` etc., the
+/// authored document), lower it with `font_bytes` as the `"default"` font, and store the
+/// resulting Scene. This is the on-device counterpart of `engine-wasm::bake()` — same
+/// `lower::lower` call, just reached from Kotlin/JNI instead of JS. Returns 0 on any failure
+/// (bad JSON, bad font, empty inputs).
+#[no_mangle]
+pub unsafe extern "C" fn renderer_scene_create_from_composition(
+    comp_json_ptr: *const u8,
+    comp_json_len: usize,
+    font_bytes_ptr: *const u8,
+    font_bytes_len: usize,
+    w: u32,
+    h: u32,
+    fps: f32,
+    bg_ptr: *const u8,
+    bg_len: usize,
+) -> u64 {
+    if comp_json_ptr.is_null() || comp_json_len == 0 || font_bytes_ptr.is_null() || font_bytes_len == 0 || w == 0 || h == 0 {
+        return 0;
+    }
+    let comp_bytes = slice::from_raw_parts(comp_json_ptr, comp_json_len);
+    let comp: CompNode = match serde_json::from_slice(comp_bytes) {
+        Ok(comp) => comp,
+        Err(_) => return 0,
+    };
+    let bg = if bg_ptr.is_null() || bg_len == 0 {
+        "#000000".to_string()
+    } else {
+        match std::str::from_utf8(slice::from_raw_parts(bg_ptr, bg_len)) {
+            Ok(s) => s.to_string(),
+            Err(_) => return 0,
+        }
+    };
+
+    let font_bytes = slice::from_raw_parts(font_bytes_ptr, font_bytes_len);
+    let Some(font) = typography::font::Font::load(font_bytes) else { return 0 };
+    let mut fonts = lower::FontSet::new();
+    fonts.insert("default".to_string(), font);
+
+    let root = lower::lower(&comp, &fonts, fps, w as f32, h as f32);
+    let scene = Scene { fps, width: w, height: h, bg, root, audio: vec![], visual: vec![] };
+
+    let mut registry = match registry().lock() {
+        Ok(registry) => registry,
+        Err(_) => return 0,
+    };
+    insert_scene(&mut registry, scene)
+}
+
+/// Decode PNG/JPEG `bytes` and register them under `uri` for `scene_id`'s `Node::Image`
+/// lookups. Mirrors `engine-wasm`'s `decode_image_bytes`/`set_image` — duplicated rather than
+/// shared since the two crates target different platforms.
+#[no_mangle]
+pub unsafe extern "C" fn renderer_set_image(
+    scene_id: u64,
+    uri_ptr: *const u8,
+    uri_len: usize,
+    bytes_ptr: *const u8,
+    bytes_len: usize,
+) -> i32 {
+    if scene_id == 0 || uri_ptr.is_null() || uri_len == 0 || bytes_ptr.is_null() || bytes_len == 0 {
+        return ERR_INVALID_ARGUMENT;
+    }
+    let uri = match std::str::from_utf8(slice::from_raw_parts(uri_ptr, uri_len)) {
+        Ok(s) => s.to_string(),
+        Err(_) => return ERR_INVALID_ARGUMENT,
+    };
+    let bytes = slice::from_raw_parts(bytes_ptr, bytes_len);
+    let pixmap = match decode_image_bytes(bytes) {
+        Ok(pixmap) => pixmap,
+        Err(_) => return ERR_INVALID_ARGUMENT,
+    };
+
+    let mut registry = match registry().lock() {
+        Ok(registry) => registry,
+        Err(_) => return ERR_LOCK,
+    };
+    let Some(entry) = registry.scenes.get_mut(&scene_id) else {
+        return ERR_UNKNOWN_SCENE;
+    };
+    entry.media.insert(uri, pixmap);
+    OK
+}
+
+/// Decode PNG/JPEG bytes (sniffed by magic number) into a `Pixmap`. Mirrors
+/// `cli::serve::decode_image` / `engine-wasm::decode_image_bytes`.
+fn decode_image_bytes(bytes: &[u8]) -> Result<tiny_skia::Pixmap, String> {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        tiny_skia::Pixmap::decode_png(bytes).map_err(|e| format!("png: {e}"))
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        let mut dec = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
+        let px = dec.decode().map_err(|e| format!("jpeg: {e}"))?;
+        let info = dec.info().ok_or("jpeg: no info")?;
+        let (w, h) = (info.width as u32, info.height as u32);
+        let mut pm = tiny_skia::Pixmap::new(w, h).ok_or("jpeg: bad dims")?;
+        let dst = pm.pixels_mut();
+        match info.pixel_format {
+            jpeg_decoder::PixelFormat::RGB24 => {
+                for (i, p) in dst.iter_mut().enumerate() {
+                    let (r, g, b) = (px[i * 3], px[i * 3 + 1], px[i * 3 + 2]);
+                    *p = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, 255).unwrap();
+                }
+            }
+            jpeg_decoder::PixelFormat::L8 => {
+                for (i, p) in dst.iter_mut().enumerate() {
+                    let v = px[i];
+                    *p = tiny_skia::PremultipliedColorU8::from_rgba(v, v, v, 255).unwrap();
+                }
+            }
+            other => return Err(format!("jpeg: unsupported pixel format {other:?}")),
+        }
+        Ok(pm)
+    } else {
+        Err("unrecognized image (not PNG/JPEG)".into())
+    }
 }
 
 /// Destroy a previously created scene. Unknown ids are ignored.
@@ -95,16 +226,16 @@ pub unsafe extern "C" fn renderer_frame(
         Ok(registry) => registry,
         Err(_) => return ERR_LOCK,
     };
-    let scene = match registry_guard.scenes.get(&scene_id) {
-        Some(scene) => scene,
+    let entry = match registry_guard.scenes.get(&scene_id) {
+        Some(entry) => entry,
         None => return ERR_UNKNOWN_SCENE,
     };
-    if scene.width != w || scene.height != h {
+    if entry.scene.width != w || entry.scene.height != h {
         return ERR_SIZE_MISMATCH;
     }
 
-    let frame = time_ms as f32 * scene.fps / 1000.0;
-    let pixmap = renderer::render_scene(scene, frame);
+    let frame = time_ms as f32 * entry.scene.fps / 1000.0;
+    let pixmap = renderer::render_scene_with_media(&entry.scene, frame, &entry.media);
     let tight = pixmap.data(); // premultiplied RGBA8, tightly packed (stride == w*4)
 
     let stride = stride as usize;
@@ -137,9 +268,14 @@ pub unsafe extern "C" fn renderer_frame(
 /// these names have one) — rename `RustBridge` or move package and these must be renamed to match.
 #[cfg(target_os = "android")]
 mod android {
-    use jni::objects::{JByteArray, JClass};
-    use jni::sys::{jint, jlong};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    use jni::objects::{JByteArray, JClass, JObject, JString};
+    use jni::sys::{jfloat, jint, jlong};
     use jni::JNIEnv;
+    use ndk::hardware_buffer_format::HardwareBufferFormat;
+    use ndk::native_window::NativeWindow;
 
     #[no_mangle]
     pub extern "system" fn Java_expo_modules_mintuberenderer_RustBridge_rendererSceneCreate<'local>(
@@ -152,6 +288,74 @@ mod android {
             Err(_) => return 0,
         };
         unsafe { super::renderer_scene_create(bytes.as_ptr(), bytes.len()) as jlong }
+    }
+
+    /// On-device counterpart of `engine-wasm::bake()` — parses a Composition (not a Scene),
+    /// lowers it with `font_bytes` as the `"default"` font, and stores the resulting Scene.
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_mintuberenderer_RustBridge_rendererSceneCreateFromComposition<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        comp_json: JByteArray<'local>,
+        font_bytes: JByteArray<'local>,
+        w: jint,
+        h: jint,
+        fps: jfloat,
+        bg: JString<'local>,
+    ) -> jlong {
+        let comp_bytes = match env.convert_byte_array(&comp_json) {
+            Ok(bytes) => bytes,
+            Err(_) => return 0,
+        };
+        let font = match env.convert_byte_array(&font_bytes) {
+            Ok(bytes) => bytes,
+            Err(_) => return 0,
+        };
+        let bg_string: String = match env.get_string(&bg) {
+            Ok(s) => s.into(),
+            Err(_) => return 0,
+        };
+        unsafe {
+            super::renderer_scene_create_from_composition(
+                comp_bytes.as_ptr(),
+                comp_bytes.len(),
+                font.as_ptr(),
+                font.len(),
+                w as u32,
+                h as u32,
+                fps,
+                bg_string.as_ptr(),
+                bg_string.len(),
+            ) as jlong
+        }
+    }
+
+    /// Decode `bytes` (PNG/JPEG) and register them under `uri` for `scene_id`'s `Node::Image`.
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_mintuberenderer_RustBridge_rendererSetImage<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        scene_id: jlong,
+        uri: JString<'local>,
+        image_bytes: JByteArray<'local>,
+    ) -> jint {
+        let uri_string: String = match env.get_string(&uri) {
+            Ok(s) => s.into(),
+            Err(_) => return super::ERR_INVALID_ARGUMENT,
+        };
+        let bytes = match env.convert_byte_array(&image_bytes) {
+            Ok(bytes) => bytes,
+            Err(_) => return super::ERR_INVALID_ARGUMENT,
+        };
+        unsafe {
+            super::renderer_set_image(
+                scene_id as u64,
+                uri_string.as_ptr(),
+                uri_string.len(),
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+        }
     }
 
     #[no_mangle]
@@ -204,6 +408,115 @@ mod android {
             }
         }
         result
+    }
+
+    struct SurfaceRegistry {
+        next_id: u64,
+        windows: HashMap<u64, NativeWindow>,
+    }
+
+    fn surface_registry() -> &'static Mutex<SurfaceRegistry> {
+        static REGISTRY: OnceLock<Mutex<SurfaceRegistry>> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(SurfaceRegistry { next_id: 1, windows: HashMap::new() }))
+    }
+
+    /// Wrap a Kotlin `Surface` (from a `SurfaceView`) as an `ANativeWindow`, forcing RGBA_8888
+    /// (so the buffer's byte order always matches `render_scene`'s straight output — no BGRA
+    /// swizzle needed on this path) and an explicit `w`x`h` buffer resolution *independent of
+    /// the View's actual on-screen size* — Android scales to fit when compositing, so preview
+    /// resolution stays decoupled from output resolution (architecture doc §6) instead of
+    /// being whatever dp size the view happens to be laid out at.
+    /// Returns 0 on failure (matches `renderer_scene_create`'s "0 = invalid" convention).
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_mintuberenderer_RustBridge_rendererSurfaceAttach<'local>(
+        env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        surface: JObject<'local>,
+        w: jint,
+        h: jint,
+    ) -> jlong {
+        let window = unsafe { NativeWindow::from_surface(env.get_raw(), surface.as_raw()) };
+        let Some(window) = window else { return 0 };
+        if window.set_buffers_geometry(w, h, Some(HardwareBufferFormat::R8G8B8A8_UNORM)).is_err() {
+            return 0;
+        }
+
+        let mut registry = match surface_registry().lock() {
+            Ok(registry) => registry,
+            Err(_) => return 0,
+        };
+        let id = registry.next_id;
+        registry.next_id = registry.next_id.wrapping_add(1).max(1);
+        registry.windows.insert(id, window);
+        id as jlong
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_mintuberenderer_RustBridge_rendererSurfaceDetach(
+        _env: JNIEnv,
+        _class: JClass,
+        surface_id: jlong,
+    ) {
+        if let Ok(mut registry) = surface_registry().lock() {
+            registry.windows.remove(&(surface_id as u64));
+        }
+    }
+
+    /// Zero-JNI-copy present: lock the surface's next buffer and write `render_scene`'s pixels
+    /// straight into that native memory (no byte[] crosses the JNI boundary at all — contrast
+    /// with `rendererFrame` above, whose whole job is marshaling pixels *through* JNI). Unlocks
+    /// and posts to the screen when `lock_guard` drops. One remaining internal copy (the
+    /// `Pixmap` `render_scene` returns, into the locked buffer) — true in-place rasterization
+    /// would need `render_scene` itself to draw into a caller `PixmapMut`, a change to the
+    /// shared `renderer` crate this doesn't make.
+    #[no_mangle]
+    pub extern "system" fn Java_expo_modules_mintuberenderer_RustBridge_rendererPresentFrame(
+        _env: JNIEnv,
+        _class: JClass,
+        surface_id: jlong,
+        scene_id: jlong,
+        time_ms: jint,
+    ) -> jint {
+        let surfaces = match surface_registry().lock() {
+            Ok(surfaces) => surfaces,
+            Err(_) => return super::ERR_LOCK,
+        };
+        let Some(window) = surfaces.windows.get(&(surface_id as u64)) else {
+            return super::ERR_INVALID_ARGUMENT;
+        };
+
+        let scenes = match super::registry().lock() {
+            Ok(scenes) => scenes,
+            Err(_) => return super::ERR_LOCK,
+        };
+        let Some(entry) = scenes.scenes.get(&(scene_id as u64)) else {
+            return super::ERR_UNKNOWN_SCENE;
+        };
+
+        let mut buffer = match window.lock(None) {
+            Ok(buffer) => buffer,
+            Err(_) => return super::ERR_BUFFER,
+        };
+        if buffer.width() as u32 != entry.scene.width || buffer.height() as u32 != entry.scene.height {
+            return super::ERR_SIZE_MISMATCH;
+        }
+        let row_bytes = buffer.width() * 4;
+        let stride_bytes = buffer.stride() * 4;
+        let Some(dest) = buffer.bytes() else { return super::ERR_BUFFER };
+
+        let frame = time_ms as f32 * entry.scene.fps / 1000.0;
+        let pixmap = renderer::render_scene_with_media(&entry.scene, frame, &entry.media);
+        let source = pixmap.data(); // premultiplied RGBA8, tight rows (stride == width*4)
+
+        for (source_row, dest_row) in source.chunks_exact(row_bytes).zip(dest.chunks_exact_mut(stride_bytes)) {
+            // SAFETY: `dest_row[..row_bytes]` is exactly `row_bytes` bytes of caller (Android
+            // compositor) memory, valid for writes for the lifetime of `buffer`; `source_row` is
+            // `row_bytes` initialized bytes from `pixmap`. Non-overlapping (distinct allocations).
+            unsafe {
+                std::ptr::copy_nonoverlapping(source_row.as_ptr(), dest_row.as_mut_ptr() as *mut u8, row_bytes);
+            }
+        }
+        super::OK
     }
 }
 
@@ -263,5 +576,91 @@ mod tests {
         let result = unsafe { renderer_frame(id, 0, output.as_mut_ptr(), 2, 2, 8, FORMAT_RGBA) };
         assert_eq!(result, ERR_SIZE_MISMATCH);
         renderer_scene_destroy(id);
+    }
+
+    fn font_bytes() -> Vec<u8> {
+        std::fs::read("../typography/assets/BeVietnamPro-Regular.ttf").expect("read test font")
+    }
+
+    #[test]
+    fn create_from_composition_lowers_text_and_renders_ink() {
+        let comp = br##"{
+            "type": "textblock",
+            "blockWidth": 900.0,
+            "runs": [{"text": "Hi", "sizeClass": "med", "fill": "#FFFFFF"}]
+        }"##;
+        let font = font_bytes();
+        let bg = b"#000000";
+        let id = unsafe {
+            renderer_scene_create_from_composition(
+                comp.as_ptr(), comp.len(),
+                font.as_ptr(), font.len(),
+                200, 200, 30.0,
+                bg.as_ptr(), bg.len(),
+            )
+        };
+        assert_ne!(id, 0, "composition should lower and produce a scene");
+
+        let mut output = vec![0u8; 200 * 200 * 4];
+        let result = unsafe { renderer_frame(id, 0, output.as_mut_ptr(), 200, 200, 200 * 4, FORMAT_RGBA) };
+        assert_eq!(result, OK);
+        assert!(output.chunks_exact(4).any(|p| p[0] > 100 || p[1] > 100 || p[2] > 100), "expected some white-ish glyph ink, got an all-black frame");
+        renderer_scene_destroy(id);
+    }
+
+    #[test]
+    fn create_from_composition_rejects_malformed_json() {
+        let bad = b"{not json";
+        let font = font_bytes();
+        let bg = b"#000000";
+        let id = unsafe {
+            renderer_scene_create_from_composition(
+                bad.as_ptr(), bad.len(),
+                font.as_ptr(), font.len(),
+                200, 200, 30.0,
+                bg.as_ptr(), bg.len(),
+            )
+        };
+        assert_eq!(id, 0);
+    }
+
+    #[test]
+    fn set_image_registers_media_and_render_draws_it() {
+        let mut solid_red = tiny_skia::Pixmap::new(4, 4).unwrap();
+        solid_red.fill(tiny_skia::Color::from_rgba8(220, 20, 20, 255));
+        let png = solid_red.encode_png().expect("encode test png");
+
+        let json = br##"{"fps":30,"width":8,"height":8,"bg":"#000000",
+            "root":{"type":"group","children":[
+                {"type":"image","x":0,"y":0,"w":8,"h":8,"uri":"bg"}
+            ]}}"##;
+        let id = unsafe { renderer_scene_create(json.as_ptr(), json.len()) };
+        assert_ne!(id, 0);
+
+        // before set_image: "bg" isn't registered, so the Image node is a no-op (black bg)
+        let mut before = [0u8; 8 * 8 * 4];
+        unsafe { renderer_frame(id, 0, before.as_mut_ptr(), 8, 8, 8 * 4, FORMAT_RGBA) };
+        assert!(before.chunks_exact(4).all(|p| p[0] < 50), "no red before set_image");
+
+        let uri = b"bg";
+        let result = unsafe { renderer_set_image(id, uri.as_ptr(), uri.len(), png.as_ptr(), png.len()) };
+        assert_eq!(result, OK);
+
+        let mut after = [0u8; 8 * 8 * 4];
+        unsafe { renderer_frame(id, 0, after.as_mut_ptr(), 8, 8, 8 * 4, FORMAT_RGBA) };
+        assert!(after.chunks_exact(4).all(|p| p[0] > 150 && p[1] < 60 && p[2] < 60), "expected red-ish image after set_image, got {:?}", &after[..4]);
+        renderer_scene_destroy(id);
+    }
+
+    #[test]
+    fn set_image_rejects_unknown_scene() {
+        let png = {
+            let mut pm = tiny_skia::Pixmap::new(1, 1).unwrap();
+            pm.fill(tiny_skia::Color::BLACK);
+            pm.encode_png().unwrap()
+        };
+        let uri = b"bg";
+        let result = unsafe { renderer_set_image(999, uri.as_ptr(), uri.len(), png.as_ptr(), png.len()) };
+        assert_eq!(result, ERR_UNKNOWN_SCENE);
     }
 }

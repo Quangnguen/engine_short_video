@@ -10,3 +10,6 @@ web/composition.json
 # local render daemon output (heavy, reproducible)
 engine-out/
 **/engine-out/
+
+# external content-pipeline data (Mintube factory output), not engine source
+/0012-vn-emotional-reflection/

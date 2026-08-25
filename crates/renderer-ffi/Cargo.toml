@@ -9,9 +9,18 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 ir = { path = "../ir" }
 renderer = { path = "../renderer" }
+lower = { path = "../lower" }
+typography = { path = "../typography" }
 serde_json = { workspace = true }
+tiny-skia = "0.11"
+jpeg-decoder = "0.3"
 
 # JNI naming-convention wrappers around the plain C ABI, Android-only — the C ABI itself
 # (renderer_frame/renderer_scene_create/renderer_scene_destroy) stays JNI-agnostic for iOS.
+# `ndk` gives safe-ish bindings to ANativeWindow (NDK C API, links against libandroid — no
+# separate C++/CMake needed) so the zero-copy preview path can lock the Surface's buffer and
+# have tiny-skia rasterize straight into it, instead of copying a Rust-owned pixel buffer
+# across JNI and through Bitmap.setPixels.
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+ndk = { version = "0.9", features = ["rwh_06"] }

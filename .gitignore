@@ -8,3 +8,6 @@ web/composition.json
 # local render daemon output (heavy, reproducible)
 engine-out/
 **/engine-out/
+
+# ad-hoc server logs from local dev (npx serve, cli serve, ...)
+*.log

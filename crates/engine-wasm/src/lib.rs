@@ -17,9 +17,9 @@ use expr::Val;
 use ir::comp::CompNode;
 use ir::scene::{Node, Scene, Seg, Xform};
 use lower::FontSet;
-use renderer::render_scene;
+use renderer::{render_scene_with_media, MediaMap};
 use serde::Serialize;
-use tiny_skia::{Point, Transform};
+use tiny_skia::{Pixmap, Point, Transform};
 use typography::font::Font;
 use wasm_bindgen::prelude::*;
 
@@ -31,6 +31,41 @@ pub struct Engine {
     h: u32,
     fps: f32,
     scene: Scene,     // derived (lowered) from `comp`; re-built on every edit
+    media: MediaMap,  // uri -> decoded pixels, for `Node::Image` (e.g. a user-uploaded photo)
+}
+
+/// Decode PNG/JPEG bytes (sniffed by magic number) into a `Pixmap` — the `Node::Image`
+/// media-map value. Mirrors `cli::serve::decode_image`; duplicated rather than shared since
+/// the two crates target different platforms (native vs. `wasm32-unknown-unknown`).
+fn decode_image_bytes(bytes: &[u8]) -> Result<Pixmap, String> {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        Pixmap::decode_png(bytes).map_err(|e| format!("png: {e}"))
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        let mut dec = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
+        let px = dec.decode().map_err(|e| format!("jpeg: {e}"))?;
+        let info = dec.info().ok_or("jpeg: no info")?;
+        let (w, h) = (info.width as u32, info.height as u32);
+        let mut pm = Pixmap::new(w, h).ok_or("jpeg: bad dims")?;
+        let dst = pm.pixels_mut();
+        match info.pixel_format {
+            jpeg_decoder::PixelFormat::RGB24 => {
+                for (i, p) in dst.iter_mut().enumerate() {
+                    let (r, g, b) = (px[i * 3], px[i * 3 + 1], px[i * 3 + 2]);
+                    *p = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, 255).unwrap();
+                }
+            }
+            jpeg_decoder::PixelFormat::L8 => {
+                for (i, p) in dst.iter_mut().enumerate() {
+                    let v = px[i];
+                    *p = tiny_skia::PremultipliedColorU8::from_rgba(v, v, v, 255).unwrap();
+                }
+            }
+            other => return Err(format!("jpeg: unsupported pixel format {other:?}")),
+        }
+        Ok(pm)
+    } else {
+        Err("unrecognized image (not PNG/JPEG)".into())
+    }
 }
 
 /// First `TextBlock` in the Composition tree (edits target it — the common single-block case).
@@ -117,7 +152,7 @@ impl Engine {
         fonts.insert("default".to_string(), font);
         let root: Node = lower::lower(&comp, &fonts, fps, w as f32, h as f32);
         let scene = Scene { fps, width: w, height: h, bg: "#000000".to_string(), root, audio: vec![], visual: vec![] };
-        Engine { comp, fonts, w, h, fps, scene }
+        Engine { comp, fonts, w, h, fps, scene, media: MediaMap::new() }
     }
 
     /// Re-lower `self.comp` → `self.scene` after an edit.
@@ -131,11 +166,13 @@ impl Engine {
 impl Engine {
     /// Parse `composition_json` (an `ir::comp::CompNode`), load `font_bytes` as the
     /// `"default"` font, and lower ONCE into a parametric `Scene` sized `w x h` at `fps`.
+    /// Returns `Err` (a JS `Error`, catchable with `try`/`catch`) on invalid JSON instead of
+    /// panicking, since `composition_json` is expected to come from user-authored input.
     #[wasm_bindgen(constructor)]
-    pub fn new(composition_json: &str, font_bytes: &[u8], w: u32, h: u32, fps: f32) -> Engine {
+    pub fn new(composition_json: &str, font_bytes: &[u8], w: u32, h: u32, fps: f32) -> Result<Engine, JsValue> {
         let comp: CompNode = serde_json::from_str(composition_json)
-            .unwrap_or_else(|e| panic!("engine-wasm: failed to parse composition JSON: {e}"));
-        Engine::build(comp, font_bytes, w, h, fps)
+            .map_err(|e| JsValue::from_str(&format!("invalid composition JSON: {e}")))?;
+        Ok(Engine::build(comp, font_bytes, w, h, fps))
     }
 
     /// Bootstrap demo ("Tôi phát hiện", word-fadeUp) built in Rust — gets pixels on the canvas
@@ -148,7 +185,7 @@ impl Engine {
     /// to wrap in a JS `ImageData` (`tiny_skia::Pixmap::data()` is premultiplied; un-premultiply
     /// so the canvas doesn't double-darken translucent pixels).
     pub fn render(&self, frame: f32) -> Vec<u8> {
-        let pm = render_scene(&self.scene, frame);
+        let pm = render_scene_with_media(&self.scene, frame, &self.media);
         let mut out = pm.data().to_vec();
         for px in out.chunks_exact_mut(4) {
             let a = px[3] as u32;
@@ -168,6 +205,16 @@ impl Engine {
         let mut out: Vec<Selectable> = Vec::new();
         collect_selectables(&self.scene.root, Transform::identity(), frame, self.fps, &mut out);
         serde_json::to_string(&out).unwrap_or_else(|e| panic!("engine-wasm: failed to serialize selectables: {e}"))
+    }
+
+    /// Decode PNG/JPEG `bytes` and register them under `uri` for `Node::Image` lookups (e.g. a
+    /// user-uploaded photo referenced by the composition as `{"type":"image","uri":"bg",...}`).
+    /// No re-lower needed — media is resolved by uri at render time, not baked into the Scene.
+    /// Errors (bad/unsupported bytes) are a catchable JS error rather than a panic.
+    pub fn set_image(&mut self, uri: String, bytes: &[u8]) -> Result<(), JsValue> {
+        let pixmap = decode_image_bytes(bytes).map_err(|e| JsValue::from_str(&e))?;
+        self.media.insert(uri, pixmap);
+        Ok(())
     }
 
     // ---- edit API: mutate the Composition, then re-lower (live update) --------------------
@@ -382,14 +429,14 @@ mod tests {
 
     #[test]
     fn render_returns_w_times_h_times_4_bytes() {
-        let engine = Engine::new(&demo_composition_json(), &font_bytes(), W, H, FPS);
+        let engine = Engine::new(&demo_composition_json(), &font_bytes(), W, H, FPS).unwrap();
         let pixels = engine.render(0.0);
         assert_eq!(pixels.len(), (W * H * 4) as usize);
     }
 
     #[test]
     fn selectables_parses_to_block_and_run_ids_with_plausible_bboxes() {
-        let engine = Engine::new(&demo_composition_json(), &font_bytes(), W, H, FPS);
+        let engine = Engine::new(&demo_composition_json(), &font_bytes(), W, H, FPS).unwrap();
         // frame 30: well past the ~2s(*30fps? no, ENTRANCE_DUR_SEC*fps) word-fade entrance,
         // so both runs have settled ink to bound.
         let json = engine.selectables(30.0);
@@ -417,7 +464,7 @@ mod tests {
 
     #[test]
     fn editing_a_run_persists_in_composition_and_still_renders() {
-        let mut e = Engine::new(&demo_composition_json(), &font_bytes(), W, H, FPS);
+        let mut e = Engine::new(&demo_composition_json(), &font_bytes(), W, H, FPS).unwrap();
         e.set_run_fill(0, "#FF0000".to_string());
         e.set_run_text(0, "XIN".to_string());
         e.set_run_size(0, "huge".to_string());
@@ -429,5 +476,35 @@ mod tests {
         let buf = e.render(30.0);
         assert_eq!(buf.len(), (W * H * 4) as usize);
         assert!(buf.chunks_exact(4).any(|p| p[0] > 100 && p[1] < 60 && p[2] < 60), "edited run should render red-ish ink");
+    }
+
+    // No native test for the invalid-JSON `Err` path: constructing a `JsValue` outside a real
+    // wasm32+JS host aborts the process (wasm-bindgen's JS glue isn't linked on native targets),
+    // so that branch is only exercisable from the browser/wasm-bindgen-test, not `cargo test`.
+
+    #[test]
+    fn set_image_registers_media_and_render_draws_it() {
+        let mut solid_red = Pixmap::new(4, 4).unwrap();
+        solid_red.fill(tiny_skia::Color::from_rgba8(220, 20, 20, 255));
+        let png = solid_red.encode_png().expect("encode test png");
+
+        let comp = r##"{
+            "children": [
+                {"type": "image", "x": 0, "y": 0, "w": 1080, "h": 1920, "uri": "bg"},
+                {"type": "textblock", "blockWidth": 900.0,
+                 "runs": [{"text": "Hi", "sizeClass": "med", "fill": "#FFFFFF"}]}
+            ]
+        }"##;
+        let mut engine = Engine::new(comp, &font_bytes(), W, H, FPS).unwrap();
+
+        // before set_image: "bg" isn't in the media map, so the Image node is a no-op (black bg)
+        let before = engine.render(0.0);
+        assert!(before.chunks_exact(4).all(|p| !(p[0] > 150 && p[1] < 60 && p[2] < 60)), "no red before set_image");
+
+        engine.set_image("bg".to_string(), &png).expect("valid PNG must decode");
+        let after = engine.render(0.0);
+        // a corner pixel (away from centered text) should now show the uploaded image's color
+        let corner = &after[..4];
+        assert!(corner[0] > 150 && corner[1] < 60 && corner[2] < 60, "corner should be red-ish after set_image, got {corner:?}");
     }
 }

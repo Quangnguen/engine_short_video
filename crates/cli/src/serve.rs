@@ -84,6 +84,11 @@ struct RenderRequest {
     /// over `composition`, and needs NO font — all text is already glyph-outline Paths.
     #[serde(default)]
     scene: Option<Scene>,
+    /// Audio timeline for the `composition` path (ignored when `scene` is sent directly — a
+    /// pre-baked Scene already carries its own `audio`). Region `uri`s resolve from `media` like
+    /// `Node::Image.uri`; non-image bytes in `media` are treated as audio source data.
+    #[serde(default)]
+    audio: Vec<ir::scene::AudioTrack>,
     /// EBU R128 integrated-loudness target for the mixed track (LUFS). Default -14.
     #[serde(default = "d_loudnorm")]
     loudnorm: f32,
@@ -147,21 +152,27 @@ fn handle(mut stream: TcpStream, fonts: &FontSet, out_dir: &Path) -> std::io::Re
         }
     }
 
+    // CORS: this daemon is meant to be called from the browser demo running on a different
+    // origin (a different localhost port counts as cross-origin), so every response carries
+    // an open Allow-Origin and preflight `OPTIONS` requests get an empty 204 to approve on.
+    if method == "OPTIONS" {
+        return respond_cors(&mut stream, 204, "No Content", "");
+    }
     if method == "GET" && path == "/health" {
-        return respond(&mut stream, 200, "OK", r#"{"ok":true}"#);
+        return respond_cors(&mut stream, 200, "OK", r#"{"ok":true}"#);
     }
     if method == "POST" && path == "/render" {
         let mut body = vec![0u8; content_length];
         reader.read_exact(&mut body)?;
         match render_body(&body, fonts, out_dir) {
-            Ok(json) => respond(&mut stream, 200, "OK", &json),
+            Ok(json) => respond_cors(&mut stream, 200, "OK", &json),
             Err(e) => {
                 let msg = e.to_string().replace('"', "'");
-                respond(&mut stream, 500, "Error", &format!(r#"{{"error":"{msg}"}}"#))
+                respond_cors(&mut stream, 500, "Error", &format!(r#"{{"error":"{msg}"}}"#))
             }
         }
     } else {
-        respond(&mut stream, 404, "Not Found", r#"{"error":"not found"}"#)
+        respond_cors(&mut stream, 404, "Not Found", r#"{"error":"not found"}"#)
     }
 }
 
@@ -185,12 +196,15 @@ fn render_body(body: &[u8], fonts: &FontSet, out_dir: &Path) -> Res<String> {
     }
 
     // Scene: a pre-baked Scene (lowered in WASM upstream — no font needed) if provided, else
-    // lower a Composition (or the demo) locally with the daemon's font.
+    // lower a Composition (or the demo) locally with the daemon's font. `req.audio` only applies
+    // to the composition path — a pre-baked Scene already carries whatever audio it was baked with.
     let scene = if let Some(s) = req.scene {
         s
     } else {
         let comp: CompNode = req.composition.clone().unwrap_or_else(demo_composition);
-        lower_to_scene(&comp, fonts, req.fps as f32, req.w, req.h, &req.bg)
+        let mut scene = lower_to_scene(&comp, fonts, req.fps as f32, req.w, req.h, &req.bg);
+        scene.audio = req.audio.clone();
+        scene
     };
 
     let name = req
@@ -368,9 +382,11 @@ fn now_id() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
-fn respond(stream: &mut TcpStream, code: u16, reason: &str, body: &str) -> std::io::Result<()> {
+/// Write an HTTP response, with the CORS headers a cross-origin browser `fetch` (the web demo,
+/// on a different localhost port) needs both on the real response and its preflight `OPTIONS`.
+fn respond_cors(stream: &mut TcpStream, code: u16, reason: &str, body: &str) -> std::io::Result<()> {
     let res = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n\r\n{body}",
         body.as_bytes().len()
     );
     stream.write_all(res.as_bytes())?;
